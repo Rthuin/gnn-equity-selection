@@ -1,0 +1,23 @@
+{
+  "seed": 0,
+  "horizon_days": 21,
+  "arms": [
+    "frozen",
+    "scheduled",
+    "detector"
+  ],
+  "graph_arms": [
+    "static",
+    "dynamic"
+  ],
+  "detector": {
+    "warmup_months": 6,
+    "threshold_frac": 0.5
+  },
+  "start": "2025-01-01",
+  "quick": false,
+  "data_start": "2015-01-02",
+  "data_end": "2026-12-15",
+  "n_tickers": 99,
+  "n_decision_dates": 23
+}
