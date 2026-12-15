@@ -379,3 +379,132 @@ def test_detector_end_to_end(monkeypatch):
     assert all(pd.Timestamp(d) > flip_date for d in retrain_dates)
     assert (out_det["arm"] == "detector").all()
     assert not out_frozen["retrained"].any()
+
+
+# ----------------------------------------------- final-review fixes ---
+
+def test_eval_dates_train_on_full_history(frames, spy_env):
+    """With eval_dates set, training draws from the FULL dataset while
+    predictions are emitted only at the eval dates."""
+    close, volume = frames
+    full_grid = decision_dates(close, start="2022-06-01")
+    eval_dates = decision_dates(close, start="2025-01-01")
+    dataset = build_dataset(close, volume, full_grid)
+    out = run_walk_forward("spy", dataset, eval_dates=eval_dates)
+    # only eval dates emit predictions
+    assert set(out["date"]) == set(eval_dates)
+
+    # first fit trains on strictly more rows than a dataset restricted to
+    # the eval period alone (i.e. pre-eval history enlarges training)
+    n_full = spy_env[0]["X"].shape[0]
+    ds_eval_only = build_dataset(close, volume, eval_dates)
+    run_walk_forward("spy", ds_eval_only)
+    n_eval_only = spy_env[-1]["X"].shape[0]
+    assert n_full > n_eval_only
+
+
+def test_full_history_gives_80plus_training_sections():
+    """Spec pin: at the first 2025 eval date, the 2015-onwards monthly grid
+    provides >= 80 matured training cross-sections."""
+    from gnn_equity.data import load_ohlcv
+
+    close = load_ohlcv()["Close"]
+    full_grid = decision_dates(close, start="2015-01-01")
+    eval_dates = decision_dates(close, start="2025-01-01")
+    t0 = eval_dates[0]
+    p0 = pos_of(close, t0)
+    n_train = sum(1 for d in full_grid if pos_of(close, d) + HORIZON <= p0
+                  and d < t0)
+    assert n_train >= 80, (
+        f"only {n_train} matured training cross-sections at {t0.date()}"
+    )
+
+
+def test_detector_consumes_only_matured_ic():
+    """At decision date t, trailing IC may contain ONLY cross-sections whose
+    label_end <= t (maturity evaluated at consumption time)."""
+    from gnn_equity.backtest import CrossSection
+
+    n_months, n = 24, 10
+    rng = np.random.default_rng(5)
+    dates = pd.date_range("2023-01-02", periods=n_months, freq="MS")
+    ds = []
+    for i, t in enumerate(dates):
+        X = pd.DataFrame(
+            rng.normal(size=(n, 3)), columns=["a", "b", "c"],
+            index=[f"T{j:02d}" for j in range(n)],
+        )
+        y = X["a"]
+        # label matures ~15 days AFTER the next decision date: the IC of
+        # date t is NOT consumable at t+1 month, only at t+2 months
+        ds.append(CrossSection(
+            date=t, X=X, y=y, tickers=list(X.index), edge_index=None,
+            ret=y, label_end=t + pd.Timedelta(days=45),
+        ))
+
+    seen: list[int] = []
+
+    class RecordingDetector(backtest.ICDriftDetector):
+        def should_retrain(self, trailing_ic, baseline_ic):
+            seen.append(len(trailing_ic))
+            return False
+
+    out = run_walk_forward(
+        "ridge", ds, arm="detector", detector=RecordingDetector()
+    )
+    assert out["date"].nunique() == n_months - 2  # first two lack training
+    # the first call happens at the THIRD date (after the initial fit),
+    # sees zero matured ICs (the 2nd date's label is still 15 days out),
+    # and each later call sees exactly one more matured IC — never the
+    # unmatured label of the immediately preceding date
+    assert len(seen) == n_months - 3
+    assert seen == list(range(n_months - 3))  # m-th call sees m ICs
+    assert not out["retrained"].any()  # never fired; also pins fitted_once
+
+
+def test_static_graph_edges_remapped_by_ticker(frames, monkeypatch):
+    """Static arm must re-map the first date's edge tensor by TICKER NAME
+    onto each cross-section (positional reuse would misalign when the
+    ticker order differs); edges touching absent tickers are dropped."""
+    close, volume = frames
+    grid = decision_dates(close, start="2024-06-01")
+    dataset = build_dataset(close, volume, grid)
+    assert len(dataset) >= 3
+
+    # reverse the ticker order of the LAST (eval) cross-section
+    last = dataset[-1]
+    rev = last._replace(
+        X=last.X.iloc[::-1],
+        y=last.y.reindex(last.X.iloc[::-1].index),
+        tickers=list(last.X.iloc[::-1].index),
+        ret=last.ret.reindex(last.X.iloc[::-1].index),
+    )
+    dataset = [rev if c is last else c for c in dataset]
+
+    predict_edges: list = []
+
+    class EdgeSpy:
+        def fit(self, X, y, edge_index=None):
+            return self
+
+        def predict(self, X, edge_index=None):
+            predict_edges.append(np.asarray(edge_index) if edge_index is not None
+                                 else None)
+            return np.arange(len(X), dtype=float)
+
+    monkeypatch.setattr(backtest, "make_models",
+                        lambda seed=0: {"spy": EdgeSpy()})
+    run_walk_forward("spy", dataset, graph_arm="static")
+
+    first_edge = dataset[0].edge_index.numpy()
+    rev_index = rev.X.index
+    got = predict_edges[-1]
+    # same number of edges survive (all tickers present, just reordered)
+    assert got.shape == first_edge.shape
+    # every edge connects the SAME ticker pair as the static reference
+    first_tickers = dataset[0].tickers
+    for s, d, s0, d0 in zip(got[0], got[1], first_edge[0], first_edge[1]):
+        assert rev_index[s] == first_tickers[s0]
+        assert rev_index[d] == first_tickers[d0]
+    # and it really was a permutation, so the test is meaningful
+    assert list(rev_index) == list(reversed(first_tickers))

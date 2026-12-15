@@ -127,6 +127,27 @@ def _reindex_edges(edge: torch.Tensor | None, keep) -> torch.Tensor:
     return torch.as_tensor(out, dtype=torch.long).contiguous()
 
 
+def _remap_edges_by_ticker(
+    edge: torch.Tensor | None, src_tickers: list[str], dst_tickers: list[str]
+) -> torch.Tensor:
+    """Re-map a static edge tensor onto a different cross-section's ticker list.
+
+    The static arm reuses the first cross-section's graph everywhere; its
+    node ids are positions in ``src_tickers``. Node ids in ``dst_tickers``
+    are positional, so edges are re-mapped by TICKER NAME (never by
+    position), and edges touching a ticker absent from ``dst_tickers``
+    are dropped.
+    """
+    if edge is None or edge.numel() == 0:
+        return torch.empty((2, 0), dtype=torch.long)
+    pos = pd.Index(dst_tickers).get_indexer(pd.Index(src_tickers))
+    e = edge.numpy()
+    src, dst = pos[e[0]], pos[e[1]]
+    mask = (src >= 0) & (dst >= 0)
+    out = np.stack([src[mask], dst[mask]])
+    return torch.as_tensor(out, dtype=torch.long).contiguous()
+
+
 class ICDriftDetector:
     """Retrain trigger on realized information-coefficient decay.
 
@@ -159,6 +180,7 @@ def run_walk_forward(
     arm: str = "scheduled",
     graph_arm: str = "dynamic",
     detector=None,
+    eval_dates=None,
 ) -> pd.DataFrame:
     """Long predictions frame: date, ticker, model, arm, graph_arm, score,
     rank_target, ret, retrained. Expanding purged window.
@@ -170,8 +192,20 @@ def run_walk_forward(
       :class:`ICDriftDetector`) fires. ``baseline_ic`` is the Spearman IC
       of the freshly fitted model's predictions on the last 20% of training
       cross-sections (by time); ``trailing_ic`` is the realized per-month
-      Spearman IC of the deployed model (scores vs realized rank_target),
-      accumulated month by month during the walk.
+      Spearman IC of the deployed model (scores vs realized rank_target).
+      Maturity is evaluated at consumption time: at each decision date t,
+      only the realized ICs of cross-sections whose label_end <= t enter
+      the trailing window, so a label straddling t by even one trading day
+      is never consumed.
+
+    ``eval_dates`` (optional iterable of timestamps, e.g. a
+    :class:`pd.DatetimeIndex`) restricts PREDICTION EMISSION to those
+    dates; the training window keeps drawing from the FULL ``dataset``
+    (purged as usual). Pass the dataset built over the whole history and
+    ``eval_dates`` = the evaluation-period dates so early cross-sections
+    enlarge training instead of emitting (pre-eval) predictions. With
+    ``eval_dates=None`` every dataset date emits predictions (legacy
+    behavior).
 
     Retrain events are exposed via the boolean ``retrained`` column: True on
     the rows of a decision date where a refit (beyond the initial fit)
@@ -191,13 +225,42 @@ def run_walk_forward(
                      "score", "rank_target", "ret", "retrained"]
         )
 
+    if eval_dates is not None:
+        emit = set(pd.DatetimeIndex(pd.to_datetime(list(eval_dates))))
+        eval_set = [cs for cs in dataset if cs.date in emit]
+    else:
+        eval_set = list(dataset)
+
+    # static arm: the graph of the FIRST dataset cross-section, re-mapped
+    # by ticker name onto every other cross-section (positional reuse would
+    # silently misalign node ids whenever the ticker list/order differs).
     static_edge = dataset[0].edge_index
+    static_tickers = dataset[0].tickers
+
+    def _base_edge(cs: CrossSection) -> torch.Tensor | None:
+        if graph_arm == "dynamic":
+            return cs.edge_index
+        return _remap_edges_by_ticker(static_edge, static_tickers, cs.tickers)
+
     model = None
+    fitted_once = False
+    # detector state: realized ICs, appended only once matured
     trailing_ic: list[float] = []
+    pending: list[tuple] = []  # (label_end, scores, y) awaiting maturity
     baseline_ic = float("nan")
 
     records: list[dict] = []
-    for cs in dataset:
+    for cs in eval_set:
+        if arm == "detector":
+            # maturity evaluated at consumption time: admit realized ICs of
+            # cross-sections whose labels matured by this decision date
+            matured = [p for p in pending if p[0] is not None and p[0] <= cs.date]
+            pending = [p for p in pending if not (p[0] is not None and p[0] <= cs.date)]
+            for _, s, y in matured:
+                ic = _spearman(s, y)
+                if np.isfinite(ic):
+                    trailing_ic.append(ic)
+
         train = training_cross_sections(dataset, cs.date)
         # the decision cross-section itself is never in training
         train = [c for c in train if c.date < cs.date]
@@ -210,9 +273,8 @@ def run_walk_forward(
         for c in train:
             Xb = standardize(stats_frame, c.X)
             ok = Xb.notna().all(axis=1) & c.y.notna()
-            base_edge = c.edge_index if graph_arm == "dynamic" else static_edge
             blocks.append(
-                (Xb.loc[ok], c.y.loc[ok], _reindex_edges(base_edge, ok.to_numpy()))
+                (Xb.loc[ok], c.y.loc[ok], _reindex_edges(_base_edge(c), ok.to_numpy()))
             )
         X_fit = pd.concat([b[0] for b in blocks])
         y_fit = pd.concat([b[1] for b in blocks])
@@ -236,9 +298,9 @@ def run_walk_forward(
             model = make_models(seed=SEED)[model_name]
             model.fit(X_fit.to_numpy(), y_fit.to_numpy(), edge_index=edge_fit)
             if arm == "detector":
-                # a fit beyond the very first one (i.e. after some realized
-                # IC has accumulated) is a detector-triggered retrain event
-                retrained = bool(trailing_ic)
+                # a fit beyond the very first one is a detector-triggered
+                # retrain event
+                retrained = fitted_once
                 # baseline: IC of the fresh model on the last 20% of
                 # training cross-sections (by time), with their own
                 # block-diagonal subgraph.
@@ -249,22 +311,20 @@ def run_walk_forward(
                 edge_tail = _block_diagonal([(b[2], len(b[0])) for b in tail])
                 pred = model.predict(X_tail.to_numpy(), edge_index=edge_tail)
                 baseline_ic = _spearman(pred, y_tail.to_numpy())
+            fitted_once = True
 
         X_ev = standardize(stats_frame, cs.X)
         ok_ev = X_ev.notna().all(axis=1) & cs.y.notna()
         X_ev = X_ev.loc[ok_ev]
-        edge_ev = _reindex_edges(
-            cs.edge_index if graph_arm == "dynamic" else static_edge,
-            ok_ev.to_numpy(),
-        )
+        edge_ev = _reindex_edges(_base_edge(cs), ok_ev.to_numpy())
         scores = model.predict(X_ev.to_numpy(), edge_index=edge_ev)
 
-        # realized IC of the deployed model on this month (feeds the
-        # detector's trailing window for the next decision date)
+        # realized IC of the deployed model on this month; stored and fed
+        # to the detector's trailing window only once its label matures
         if arm == "detector":
-            ic = _spearman(scores, cs.y.loc[ok_ev].to_numpy())
-            if np.isfinite(ic):
-                trailing_ic.append(ic)
+            pending.append(
+                (cs.label_end, scores, cs.y.loc[ok_ev].to_numpy())
+            )
 
         for ticker, s in zip(X_ev.index, scores):
             records.append(

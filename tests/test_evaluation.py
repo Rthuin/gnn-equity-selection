@@ -213,3 +213,10 @@ def test_make_figures_tolerates_missing_arms(tmp_path):
     assert len(paths) == 3
     for p in paths:
         assert p.exists() and p.stat().st_size > 1000
+
+
+def test_rank_ic_rejects_multi_cell_frames():
+    """rank_ic on a frame mixing (model, arm, graph_arm) cells must raise."""
+    pred = _multi_frame()
+    with pytest.raises(ValueError, match="single"):
+        rank_ic(pred)

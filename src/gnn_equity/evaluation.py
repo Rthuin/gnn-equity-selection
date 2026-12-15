@@ -39,8 +39,22 @@ def _subset(pred: pd.DataFrame) -> pd.DataFrame:
 
 
 def rank_ic(pred: pd.DataFrame) -> pd.Series:
-    """Spearman correlation of `score` vs `rank_target` per `date`."""
+    """Spearman correlation of `score` vs `rank_target` per `date`.
+
+    The frame must belong to a SINGLE (model, arm, graph_arm) cell — mixing
+    cells would average heterogeneous IC series into one number per date,
+    so a frame with more than one cell raises. Callers pre-group (see
+    ``run_experiments`` / figure helpers for the grouping pattern).
+    """
     pred = _subset(pred)
+    keys = _ARM_KEY
+    present = pred[keys].drop_duplicates()
+    if len(present) > 1:
+        raise ValueError(
+            "rank_ic expects a single (model, arm, graph_arm) cell; got "
+            f"{len(present)} cells: {present.to_dict('records')}. "
+            "Group the prediction frame before calling rank_ic."
+        )
 
     def _ic(g: pd.DataFrame) -> float:
         if len(g) < 2:
@@ -142,7 +156,7 @@ def _default_style() -> None:
 def _fig_ic(pred: pd.DataFrame, outdir: Path) -> Path:
     """IC over time per model (scheduled arm) with retrain events marked."""
     fig, ax = plt.subplots()
-    sched = pred[pred.arm == "scheduled"]
+    sched = pred[(pred.arm == "scheduled") & (pred.graph_arm == "dynamic")]
     plotted = False
     for model, g in sched.groupby("model"):
         ic = rank_ic(g)

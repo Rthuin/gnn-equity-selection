@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -79,27 +80,33 @@ def main(argv=None) -> int:
     close = raw["Close"]
     volume = raw["Volume"]
 
-    dates = decision_dates(close, start=args.start)
+    # full-history decision dates: training draws from everything (purged
+    # as usual); prediction EMISSION is restricted to the eval dates below
+    all_dates = decision_dates(close, start="2015-01-01")
+    eval_dates = decision_dates(close, start=args.start)
     if args.quick:
-        dates = dates[-6:]
+        eval_dates = eval_dates[-6:]
     print(
         f"Data range: {close.index[0].date()} .. {close.index[-1].date()}, "
         f"{len(close)} rows, {close.shape[1]} tickers; "
-        f"{len(dates)} decision dates"
-        f" ({dates[0].date()} .. {dates[-1].date()})"
-        if len(dates)
-        else "no decision dates"
+        f"{len(all_dates)} full-history decision dates "
+        f"({all_dates[0].date()} .. {all_dates[-1].date()}); "
+        f"{len(eval_dates)} eval dates"
+        f" ({eval_dates[0].date()} .. {eval_dates[-1].date()})"
+        if len(eval_dates)
+        else "no eval dates"
     )
-    if len(dates) == 0:
-        print("ERROR: no decision dates; aborting.")
+    if len(eval_dates) == 0:
+        print("ERROR: no eval dates; aborting.")
         return 1
 
     print("Building cross-sections ...")
-    dataset = build_dataset(close, volume, dates)
+    dataset = build_dataset(close, volume, all_dates)
 
     preds: list[pd.DataFrame] = []
     by_arm: dict[str, list[pd.DataFrame]] = {}
     executed_cells: set[tuple[str, str, str]] = set()
+    cell_times: dict[str, float] = {}
 
     def _run(model_name, arm, graph_arm="dynamic"):
         cell = (model_name, arm, graph_arm)
@@ -107,6 +114,7 @@ def main(argv=None) -> int:
             raise AssertionError(f"Duplicate experiment cell requested: {cell}")
         executed_cells.add(cell)
         print(f"Running cell: model={model_name} arm={arm} graph_arm={graph_arm} ...")
+        t0 = time.perf_counter()
         detector = (
             ICDriftDetector(
                 warmup=DETECTOR_WARMUP,
@@ -116,14 +124,17 @@ def main(argv=None) -> int:
             else None
         )
         pred = run_walk_forward(
-            model_name, dataset, arm, graph_arm=graph_arm, detector=detector
+            model_name, dataset, arm, graph_arm=graph_arm, detector=detector,
+            eval_dates=eval_dates,
         )
         preds.append(pred)
         # one predictions CSV per arm (non-GCN) / per graph arm (GCN),
         # accumulating all models that ran that cell
         key = f"{arm}_{graph_arm}" if model_name == "gcn" else arm
         by_arm.setdefault(key, []).append(pred)
-        print(f"  -> {len(pred)} rows (cell {key})")
+        elapsed = time.perf_counter() - t0
+        print(f"  -> {len(pred)} rows (cell {key}) in {elapsed:.1f}s")
+        cell_times[str(cell)] = elapsed
         return pred
 
     for model in MODELS:
@@ -193,8 +204,12 @@ def main(argv=None) -> int:
         "quick": args.quick,
         "data_start": str(close.index[0].date()),
         "data_end": str(close.index[-1].date()),
-        "n_tickers": int(close.shape[1]),
-        "n_decision_dates": int(len(dates)),
+        # tradable universe: tickers actually appearing in predictions
+        "n_tickers": int(pred_all["ticker"].nunique()),
+        "n_tickers_raw": int(close.shape[1]),
+        "n_decision_dates": int(len(all_dates)),
+        "n_eval_dates": int(len(eval_dates)),
+        "cell_runtime_seconds": {k: round(v, 1) for k, v in cell_times.items()},
     }
     config_path = RESULTS_DIR / "run_config.json"
     config_path.write_text(json.dumps(config, indent=2))

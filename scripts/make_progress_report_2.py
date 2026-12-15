@@ -19,6 +19,7 @@ import pandas as pd
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from gnn_equity.data import load_ohlcv  # noqa: E402
 from gnn_equity.features import FEATURE_COLUMNS  # noqa: E402
 
 RESULTS_DIR = PROJECT_ROOT / "results"
@@ -97,20 +98,71 @@ def detector_events() -> list[str]:
     return sorted(events)
 
 
+def universe_description(config: dict) -> str:
+    """Data-derived universe sentence: tradable count + exact delisted note."""
+    raw = load_ohlcv()["Close"]
+    n_raw = int(raw.shape[1])
+    delisted = sorted(c for c in raw.columns if raw[c].isna().all())
+    n_elig = config.get("n_tickers", n_raw - len(delisted))
+    if delisted:
+        dl = ", ".join(f"`{c}`" for c in delisted)
+        dl_note = (
+            f"of the {n_raw} downloaded columns, {dl} is an all-NaN column "
+            "(no prices ever returned) and therefore never enters any "
+            "cross-section"
+            if len(delisted) == 1 else
+            f"of the {n_raw} downloaded columns, {dl} are all-NaN columns "
+            "(no prices ever returned) and therefore never enter any "
+            "cross-section"
+        )
+    else:
+        dl_note = f"all {n_raw} downloaded columns have usable price history"
+    return (
+        f"{n_elig} eligible tickers in the tradable universe "
+        f"(the tickers actually appearing in the predictions); {dl_note}"
+    )
+
+
 def build_report() -> str:
     metrics = pd.read_csv(RESULTS_DIR / "metrics_summary.csv")
     config = json.loads((RESULTS_DIR / "run_config.json").read_text())
     t1, t2 = rq1_tables(metrics)
     t3 = rq2_table(metrics)
     events = detector_events()
-    events_str = (
-        ", ".join(events) if events
-        else "none — the IC-drift detector never crossed its retraining threshold, "
-             "so the detector arm degenerated to the frozen arm in this run"
-    )
+    if events:
+        events_str = ", ".join(events)
+    else:
+        events_str = (
+            "none — the IC-drift detector never crossed its retraining "
+            "threshold, so the detector arm degenerated to the frozen arm "
+            "in this run"
+        )
     n_periods = int(metrics["ic_n"].max())
     feats = ", ".join(f"`{f}`" for f in FEATURE_COLUMNS)
     config_block = json.dumps(config, indent=2)
+    universe = universe_description(config)
+    n_eval_dates = config.get("n_eval_dates", config.get("n_decision_dates"))
+
+    # data-aware description of the detector's retrain pattern
+    n_post_warmup = max(0, int(n_eval_dates) - int(config["detector"]["warmup_months"]))
+    if n_eval_dates and events and n_post_warmup and len(events) >= n_post_warmup:
+        detector_note = (
+            f"the detector fired at every one of the {len(events)} "
+            "post-warm-up decision dates, i.e. it degenerated to the "
+            "scheduled arm under these conditions"
+        )
+    elif events:
+        detector_note = (
+            f"the detector fired on {len(events)} of {n_post_warmup} "
+            "post-warm-up decision dates"
+            if n_post_warmup
+            else f"the detector fired on {len(events)} decision dates"
+        )
+    else:
+        detector_note = (
+            "the detector never fired, i.e. it degenerated to the frozen "
+            "arm in this run"
+        )
 
     quick_note = (
         "\n> **Note.** The numbers below come from a `--quick` smoke run over the "
@@ -160,16 +212,26 @@ results. Relative to the methodology sketched in report 1, four deltas:
 ## 2. Experimental Setup
 
 **Universe.** S&P 100 constituents downloaded via `yfinance` (daily OHLCV,
-{config["data_start"]} to {config["data_end"]}); {config["n_tickers"]} eligible
-tickers — BK is dropped as delisted. Note the membership list is *today's*
-index composition applied back to 2015, which introduces survivorship bias
-(Section 5).
+{config["data_start"]} to {config["data_end"]}); {universe}. Note the
+membership list is *today's* index composition applied back to 2015, which
+introduces survivorship bias (Section 5).
 
 **Features ({len(FEATURE_COLUMNS)}).** All computed from data up to and
 including each decision date $t$: {feats}.
 
-**Monthly walk-forward protocol** (first trading day of each month from
-{config["start"]}; labels are 21-trading-day forward returns). Leakage
+**Model hyperparameters (fixed).** Lasso alpha = 0.01 and Ridge alpha = 1.0
+(small fixed regularization strengths, chosen once on an internal
+time-ordered validation split during development and kept fixed for
+determinism — no per-date tuning anywhere); LightGBM with 300 trees,
+learning rate 0.05, 15 leaves; MLP with hidden layers (32, 16) and sklearn
+early stopping; GCN: 2 layers (in → 16 → 1), Adam lr = 1e-2, MSE on the
+rank target, early stopping on a chronologically ordered 20% validation
+slice.
+
+**Monthly walk-forward protocol** (training cross-sections drawn from the
+full history back to {config["data_start"]}; predictions emitted on the first
+trading day of each month from {config["start"]}; labels are 21-trading-day
+forward returns). Leakage
 safeguards, enforced in code:
 
 - **Purge rule:** at decision date $t$, a historical cross-section is usable
@@ -215,7 +277,12 @@ correlation edges).
 
 Table 3 compares frozen vs. scheduled vs. detector arms (all dynamic-graph
 models, all windows present in the run). Detector-arm retrain events in this
-run: {events_str}.
+run: {events_str}. Interpretation: with the current training-tail baseline,
+{detector_note}; the honest reading is that this baseline (the freshly
+fitted model's in-sample IC on the last 20% of training cross-sections) is
+systematically generous relative to realized out-of-sample IC, so the
+`mean(trailing) <= 0.5 x baseline` threshold is easy to cross. Replacing it
+with a rolling baseline of *realized* ICs is the named fix (future work).
 
 **Table 3. Arm comparison: frozen vs. scheduled vs. detector (dynamic graph).**
 
@@ -242,6 +309,11 @@ run: {events_str}.
   {config["detector"]["warmup_months"]} months; post-warmup windows are
   reported separately (when present) so the blind period is never mixed into
   the verdict.
+- **Detector baseline is in-sample.** The retrain threshold compares realized
+  trailing IC against the model's training-tail IC (in-sample by
+  construction). Under these conditions the detector's firing pattern
+  approaches that of a purely scheduled refit ({detector_note}); a rolling
+  baseline of realized ICs is the named fix and remains future work.
 
 **Next steps:** listwise ranking loss; GAT ablation; sector-graph edges
 alongside correlation edges; regime-split evaluation.
