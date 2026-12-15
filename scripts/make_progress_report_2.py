@@ -143,6 +143,31 @@ def build_report() -> str:
     universe = universe_description(config)
     n_eval_dates = config.get("n_eval_dates", config.get("n_decision_dates"))
 
+    # models whose scheduled-arm IC is undefined on some/all dates (e.g.
+    # Lasso collapsing to intercept-only constant scores under full-history
+    # training with its fixed alpha) are called out honestly
+    sched_full = metrics[
+        (metrics["arm"] == "scheduled")
+        & (metrics["graph_arm"] == "dynamic")
+        & (metrics["window"] == "full")
+    ]
+    n_dates = int(metrics["ic_n"].max())
+    degenerate = sorted(
+        m for m, n in zip(sched_full["model"], sched_full["ic_n"])
+        if pd.notna(n) and int(n) < n_dates
+    )
+    if degenerate:
+        names = ", ".join(degenerate)
+        degenerate_note = (
+            f" Note: {names} produced constant (intercept-only) scores on "
+            "some evaluation dates under full-history training with the "
+            "fixed hyperparameters, so its rank IC is undefined there "
+            "(reported as NaN); the affected rows should be read as a "
+            "degenerate model, not as missing data."
+        )
+    else:
+        degenerate_note = ""
+
     # data-aware description of the detector's retrain pattern
     n_post_warmup = max(0, int(n_eval_dates) - int(config["detector"]["warmup_months"]))
     if n_eval_dates and events and n_post_warmup and len(events) >= n_post_warmup:
@@ -259,7 +284,7 @@ Table 1 reports the scheduled arm (dynamic graph) for all five models: mean
 rank IC (Spearman, score vs. realized forward-return rank), its t-statistic
 across evaluation dates, and the mean and Sharpe of the top-minus-bottom
 decile spread. Table 2 isolates the GCN graph ablation (dynamic vs. static
-correlation edges).
+correlation edges).{degenerate_note}
 
 **Table 1. Scheduled arm, dynamic graph: ranking and spread metrics per model.**
 

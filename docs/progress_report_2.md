@@ -39,16 +39,26 @@ results. Relative to the methodology sketched in report 1, four deltas:
 ## 2. Experimental Setup
 
 **Universe.** S&P 100 constituents downloaded via `yfinance` (daily OHLCV,
-2015-01-02 to 2026-12-15); 99 eligible
-tickers — BK is dropped as delisted. Note the membership list is *today's*
-index composition applied back to 2015, which introduces survivorship bias
-(Section 5).
+2015-01-02 to 2026-12-15); 98 eligible tickers in the tradable universe (the tickers actually appearing in the predictions); of the 99 downloaded columns, `BK` is an all-NaN column (no prices ever returned) and therefore never enters any cross-section. Note the
+membership list is *today's* index composition applied back to 2015, which
+introduces survivorship bias (Section 5).
 
 **Features (12).** All computed from data up to and
 including each decision date $t$: `mom_20`, `mom_60`, `mom_120`, `mom_240`, `vol_20`, `vol_60`, `vol_120`, `rev_5`, `dist_high_252`, `dist_low_252`, `dv_trend_60`, `skew_120`.
 
-**Monthly walk-forward protocol** (first trading day of each month from
-2025-01-01; labels are 21-trading-day forward returns). Leakage
+**Model hyperparameters (fixed).** Lasso alpha = 0.01 and Ridge alpha = 1.0
+(small fixed regularization strengths, chosen once on an internal
+time-ordered validation split during development and kept fixed for
+determinism — no per-date tuning anywhere); LightGBM with 300 trees,
+learning rate 0.05, 15 leaves; MLP with hidden layers (32, 16) and sklearn
+early stopping; GCN: 2 layers (in → 16 → 1), Adam lr = 1e-2, MSE on the
+rank target, early stopping on a chronologically ordered 20% validation
+slice.
+
+**Monthly walk-forward protocol** (training cross-sections drawn from the
+full history back to 2015-01-02; predictions emitted on the first
+trading day of each month from 2025-01-01; labels are 21-trading-day
+forward returns). Leakage
 safeguards, enforced in code:
 
 - **Purge rule:** at decision date $t$, a historical cross-section is usable
@@ -76,24 +86,24 @@ Table 1 reports the scheduled arm (dynamic graph) for all five models: mean
 rank IC (Spearman, score vs. realized forward-return rank), its t-statistic
 across evaluation dates, and the mean and Sharpe of the top-minus-bottom
 decile spread. Table 2 isolates the GCN graph ablation (dynamic vs. static
-correlation edges).
+correlation edges). Note: lasso produced constant (intercept-only) scores on some evaluation dates under full-history training with the fixed hyperparameters, so its rank IC is undefined there (reported as NaN); the affected rows should be read as a degenerate model, not as missing data.
 
 **Table 1. Scheduled arm, dynamic graph: ranking and spread metrics per model.**
 
 | model   |   ic_mean |   ic_t_stat |   ic_n |   spread_mean |   spread_sharpe |
 |:--------|----------:|------------:|-------:|--------------:|----------------:|
-| lasso   |   -0.0214 |       -0.4  |     21 |        0.0125 |            0.41 |
-| ridge   |   -0.0263 |       -0.56 |     21 |       -0.0031 |           -0.09 |
-| gb      |   -0.0277 |       -0.65 |     21 |       -0.0063 |           -0.26 |
-| mlp     |   -0.0312 |       -1.1  |     21 |       -0.0061 |           -0.29 |
-| gcn     |    0.0311 |        0.64 |     21 |        0.0217 |            1.16 |
+| lasso   |    0.0294 |        0.47 |     17 |        0.0183 |            0.61 |
+| ridge   |   -0.0154 |       -0.33 |     23 |        0.0125 |            0.42 |
+| gb      |   -0.0166 |       -0.51 |     23 |       -0.0122 |           -0.64 |
+| mlp     |   -0.016  |       -0.49 |     23 |        0.0097 |            0.4  |
+| gcn     |    0.0109 |        0.32 |     23 |        0.006  |            0.34 |
 
 **Table 2. GCN graph ablation (scheduled arm): dynamic vs. static edges.**
 
 | graph_arm   |   ic_mean |   ic_t_stat |   ic_n |   spread_mean |   spread_sharpe |
 |:------------|----------:|------------:|-------:|--------------:|----------------:|
-| dynamic     |    0.0311 |        0.64 |     21 |        0.0217 |            1.16 |
-| static      |    0.0042 |        0.08 |     21 |        0.0105 |            0.36 |
+| dynamic     |    0.0109 |        0.32 |     23 |        0.006  |            0.34 |
+| static      |    0.0026 |        0.08 |     23 |        0.0101 |            0.48 |
 
 ![IC over time](../results/ic_over_time.png)
 
@@ -103,38 +113,43 @@ correlation edges).
 
 Table 3 compares frozen vs. scheduled vs. detector arms (all dynamic-graph
 models, all windows present in the run). Detector-arm retrain events in this
-run: 2025-09-02, 2025-10-01, 2025-11-03, 2025-12-01, 2026-01-02, 2026-02-02, 2026-03-02, 2026-04-01, 2026-05-01, 2026-06-01, 2026-07-01, 2026-08-03, 2026-09-01, 2026-10-01, 2026-11-02.
+run: 2025-08-01, 2025-09-02, 2025-10-01, 2025-11-03, 2025-12-01, 2026-01-02, 2026-02-02, 2026-03-02, 2026-04-01, 2026-05-01, 2026-06-01, 2026-07-01, 2026-08-03, 2026-09-01, 2026-10-01, 2026-11-02. Interpretation: with the current training-tail baseline,
+the detector fired on 16 of 17 post-warm-up decision dates; the honest reading is that this baseline (the freshly
+fitted model's in-sample IC on the last 20% of training cross-sections) is
+systematically generous relative to realized out-of-sample IC, so the
+`mean(trailing) <= 0.5 x baseline` threshold is easy to cross. Replacing it
+with a rolling baseline of *realized* ICs is the named fix (future work).
 
 **Table 3. Arm comparison: frozen vs. scheduled vs. detector (dynamic graph).**
 
-| model   | arm       | window       |   ic_mean |   ic_t_stat |   ic_n |   spread_mean |   spread_sharpe |
-|:--------|:----------|:-------------|----------:|------------:|-------:|--------------:|----------------:|
-| lasso   | frozen    | full         |   -0.0618 |       -1.61 |     21 |       -0.0059 |           -0.26 |
-| lasso   | scheduled | full         |   -0.0214 |       -0.4  |     21 |        0.0125 |            0.41 |
-| lasso   | detector  | full         |   -0.0394 |       -0.84 |     21 |        0.008  |            0.25 |
-| lasso   | detector  | post\_warmup |   -0.0342 |       -0.59 |     15 |        0.0056 |            0.15 |
-| ridge   | frozen    | full         |   -0.0349 |       -0.87 |     21 |        0.0052 |            0.24 |
-| ridge   | scheduled | full         |   -0.0263 |       -0.56 |     21 |       -0.0031 |           -0.09 |
-| ridge   | detector  | full         |   -0.0311 |       -0.72 |     21 |       -0.0002 |           -0.01 |
-| ridge   | detector  | post\_warmup |   -0.0433 |       -0.85 |     15 |       -0.0094 |           -0.24 |
-| gb      | frozen    | full         |   -0.038  |       -0.89 |     21 |       -0.006  |           -0.32 |
-| gb      | scheduled | full         |   -0.0277 |       -0.65 |     21 |       -0.0063 |           -0.26 |
-| gb      | detector  | full         |   -0.0395 |       -0.84 |     21 |       -0.0114 |           -0.5  |
-| gb      | detector  | post\_warmup |   -0.0667 |       -1.49 |     15 |       -0.0195 |           -0.79 |
-| mlp     | frozen    | full         |   -0.0433 |       -1.2  |     21 |       -0.0058 |           -0.45 |
-| mlp     | scheduled | full         |   -0.0312 |       -1.1  |     21 |       -0.0061 |           -0.29 |
-| mlp     | detector  | full         |   -0.0681 |       -2.01 |     21 |       -0.0145 |           -0.68 |
-| mlp     | detector  | post\_warmup |   -0.0292 |       -0.89 |     15 |       -0.0131 |           -0.56 |
-| gcn     | frozen    | full         |   -0.0152 |       -0.32 |     21 |       -0.0048 |           -0.15 |
-| gcn     | scheduled | full         |    0.0311 |        0.64 |     21 |        0.0217 |            1.16 |
-| gcn     | detector  | full         |   -0.0136 |       -0.32 |     21 |        0.0146 |            0.74 |
-| gcn     | detector  | post\_warmup |    0.0279 |        0.72 |     15 |        0.0215 |            1.35 |
+| model   | arm       | window       | ic_mean   | ic_t_stat   |   ic_n |   spread_mean |   spread_sharpe |
+|:--------|:----------|:-------------|:----------|:------------|-------:|--------------:|----------------:|
+| lasso   | frozen    | full         | +nan      | +nan        |      0 |       -0.0039 |           -0.26 |
+| lasso   | scheduled | full         | +0.0294   | +0.47       |     17 |        0.0183 |            0.61 |
+| lasso   | detector  | full         | +nan      | +nan        |      0 |       -0.0039 |           -0.26 |
+| lasso   | detector  | post\_warmup | +nan      | +nan        |      0 |       -0.0004 |           -0.03 |
+| ridge   | frozen    | full         | -0.0144   | -0.32       |     23 |        0.0138 |            0.5  |
+| ridge   | scheduled | full         | -0.0154   | -0.33       |     23 |        0.0125 |            0.42 |
+| ridge   | detector  | full         | -0.0164   | -0.37       |     23 |        0.0143 |            0.49 |
+| ridge   | detector  | post\_warmup | -0.0330   | -0.61       |     17 |        0.013  |            0.39 |
+| gb      | frozen    | full         | +0.0155   | +0.64       |     23 |        0.0174 |            0.77 |
+| gb      | scheduled | full         | -0.0166   | -0.51       |     23 |       -0.0122 |           -0.64 |
+| gb      | detector  | full         | -0.0154   | -0.45       |     23 |       -0.0106 |           -0.51 |
+| gb      | detector  | post\_warmup | -0.0089   | -0.19       |     17 |       -0.0031 |           -0.13 |
+| mlp     | frozen    | full         | -0.0134   | -0.41       |     23 |        0.0124 |            0.48 |
+| mlp     | scheduled | full         | -0.0160   | -0.49       |     23 |        0.0097 |            0.4  |
+| mlp     | detector  | full         | -0.0215   | -0.67       |     23 |        0.016  |            0.66 |
+| mlp     | detector  | post\_warmup | +0.0147   | +0.40       |     17 |        0.0285 |            1.07 |
+| gcn     | frozen    | full         | +0.0177   | +0.53       |     23 |       -0.0005 |           -0.02 |
+| gcn     | scheduled | full         | +0.0109   | +0.32       |     23 |        0.006  |            0.34 |
+| gcn     | detector  | full         | +0.0069   | +0.21       |     23 |       -0.0007 |           -0.04 |
+| gcn     | detector  | post\_warmup | +0.0119   | +0.34       |     17 |        0.0003 |            0.02 |
 
 ![Arm comparison](../results/arm_comparison.png)
 
 ## 5. Limitations (Honest) and Next Steps
 
-- **Small evaluation sample.** This run covers at most 21 monthly
+- **Small evaluation sample.** This run covers at most 23 monthly
   evaluation periods; every table above reports the IC t-statistic alongside
   the mean, and nothing should be read as significant without it.
 - **Survivorship bias.** The universe uses the *current* S&P 100 membership
@@ -151,6 +166,11 @@ run: 2025-09-02, 2025-10-01, 2025-11-03, 2025-12-01, 2026-01-02, 2026-02-02, 202
   6 months; post-warmup windows are
   reported separately (when present) so the blind period is never mixed into
   the verdict.
+- **Detector baseline is in-sample.** The retrain threshold compares realized
+  trailing IC against the model's training-tail IC (in-sample by
+  construction). Under these conditions the detector's firing pattern
+  approaches that of a purely scheduled refit (the detector fired on 16 of 17 post-warm-up decision dates); a rolling
+  baseline of realized ICs is the named fix and remains future work.
 
 **Next steps:** listwise ranking loss; GAT ablation; sector-graph edges
 alongside correlation edges; regime-split evaluation.
@@ -190,7 +210,27 @@ report 1 (`python-docx`) is not part of the sprint venv.*
   "quick": false,
   "data_start": "2015-01-02",
   "data_end": "2026-12-15",
-  "n_tickers": 99,
-  "n_decision_dates": 23
+  "n_tickers": 98,
+  "n_tickers_raw": 99,
+  "n_decision_dates": 143,
+  "n_eval_dates": 23,
+  "cell_runtime_seconds": {
+    "('lasso', 'frozen', 'dynamic')": 6.8,
+    "('lasso', 'scheduled', 'dynamic')": 6.7,
+    "('lasso', 'detector', 'dynamic')": 6.7,
+    "('ridge', 'frozen', 'dynamic')": 7.0,
+    "('ridge', 'scheduled', 'dynamic')": 6.8,
+    "('ridge', 'detector', 'dynamic')": 6.8,
+    "('gb', 'frozen', 'dynamic')": 7.1,
+    "('gb', 'scheduled', 'dynamic')": 9.1,
+    "('gb', 'detector', 'dynamic')": 8.8,
+    "('mlp', 'frozen', 'dynamic')": 7.5,
+    "('mlp', 'scheduled', 'dynamic')": 22.5,
+    "('mlp', 'detector', 'dynamic')": 15.9,
+    "('gcn', 'frozen', 'dynamic')": 8.6,
+    "('gcn', 'scheduled', 'dynamic')": 33.8,
+    "('gcn', 'detector', 'dynamic')": 16.9,
+    "('gcn', 'scheduled', 'static')": 24.0
+  }
 }
 ```

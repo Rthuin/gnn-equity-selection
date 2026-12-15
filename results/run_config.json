@@ -18,6 +18,26 @@
   "quick": false,
   "data_start": "2015-01-02",
   "data_end": "2026-12-15",
-  "n_tickers": 99,
-  "n_decision_dates": 23
+  "n_tickers": 98,
+  "n_tickers_raw": 99,
+  "n_decision_dates": 143,
+  "n_eval_dates": 23,
+  "cell_runtime_seconds": {
+    "('lasso', 'frozen', 'dynamic')": 6.8,
+    "('lasso', 'scheduled', 'dynamic')": 6.7,
+    "('lasso', 'detector', 'dynamic')": 6.7,
+    "('ridge', 'frozen', 'dynamic')": 7.0,
+    "('ridge', 'scheduled', 'dynamic')": 6.8,
+    "('ridge', 'detector', 'dynamic')": 6.8,
+    "('gb', 'frozen', 'dynamic')": 7.1,
+    "('gb', 'scheduled', 'dynamic')": 9.1,
+    "('gb', 'detector', 'dynamic')": 8.8,
+    "('mlp', 'frozen', 'dynamic')": 7.5,
+    "('mlp', 'scheduled', 'dynamic')": 22.5,
+    "('mlp', 'detector', 'dynamic')": 15.9,
+    "('gcn', 'frozen', 'dynamic')": 8.6,
+    "('gcn', 'scheduled', 'dynamic')": 33.8,
+    "('gcn', 'detector', 'dynamic')": 16.9,
+    "('gcn', 'scheduled', 'static')": 24.0
+  }
 }
