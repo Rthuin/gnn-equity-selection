@@ -99,8 +99,13 @@ def main(argv=None) -> int:
 
     preds: list[pd.DataFrame] = []
     by_arm: dict[str, list[pd.DataFrame]] = {}
+    executed_cells: set[tuple[str, str, str]] = set()
 
     def _run(model_name, arm, graph_arm="dynamic"):
+        cell = (model_name, arm, graph_arm)
+        if cell in executed_cells:
+            raise AssertionError(f"Duplicate experiment cell requested: {cell}")
+        executed_cells.add(cell)
         print(f"Running cell: model={model_name} arm={arm} graph_arm={graph_arm} ...")
         detector = (
             ICDriftDetector(
@@ -125,11 +130,19 @@ def main(argv=None) -> int:
         for arm in ARMS:
             _run(model, arm)
 
-    # GCN graph-arm comparison (scheduled arm)
-    for graph_arm in GRAPH_ARMS:
-        _run("gcn", "scheduled", graph_arm=graph_arm)
+    # GCN graph-arm comparison (scheduled arm). The dynamic variant already
+    # ran in the main loop (default graph_arm="dynamic"), so only static is
+    # added here; each (model, arm, graph_arm) cell must appear exactly once.
+    _run("gcn", "scheduled", graph_arm="static")
+
+    assert len(executed_cells) == len(preds), "duplicate experiment cells executed"
 
     pred_all = pd.concat(preds, ignore_index=True)
+    dup_mask = pred_all.duplicated(subset=["model", "arm", "graph_arm", "date", "ticker"])
+    assert not dup_mask.any(), (
+        f"duplicate prediction rows: {int(dup_mask.sum())} "
+        f"(cells: {sorted(executed_cells)})"
+    )
 
     for key, frames in by_arm.items():
         out = RESULTS_DIR / f"predictions_{key}.csv"

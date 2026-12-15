@@ -36,4 +36,6 @@ def test_quick_run_produces_outputs(monkeypatch, tmp_path):
 
     config = json.loads((outdir / "run_config.json").read_text())
     assert config["quick"] is True
-    assert config["seed"] == 0
+    from gnn_equity.backtest import SEED
+
+    assert config["seed"] == SEED
