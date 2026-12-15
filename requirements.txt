@@ -1,0 +1,12 @@
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+statsmodels
+torch
+torch-geometric
+yfinance
+lightgbm
+pytest
+tabulate
