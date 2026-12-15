@@ -12,6 +12,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 
 from gnn_equity import backtest
 from gnn_equity.backtest import build_dataset, decision_dates, run_walk_forward
@@ -198,3 +199,88 @@ def test_pearson_of_scores_with_target_sanity(frames):
     dataset = build_dataset(close, volume, grid)
     out = run_walk_forward("ridge", dataset)
     assert out["score"].nunique() > len(out) // 2
+
+
+def test_nan_rows_reindex_edges_to_surviving_tickers(frames, spy_env):
+    """Dropping NaN rows must re-map edge_index node ids.
+
+    One training cross-section and the eval cross-section get a ticker with
+    all-NaN features; that ticker is dropped from the fit/predict rows. The
+    GCN fit edge_index must contain only re-mapped edges of surviving
+    tickers (exact-match check against the expected re-mapped block-diagonal
+    graph), and predictions must align with the surviving eval rows.
+    """
+    close, volume = frames
+    grid = decision_dates(close, start="2024-06-01")
+    dataset = build_dataset(close, volume, grid)
+    assert len(dataset) >= 3
+
+    eval_cs = dataset[-1]
+    train = [
+        c for c in dataset if c.label_end is not None and c.label_end <= eval_cs.date
+    ]
+    train = [c for c in train if c.date < eval_cs.date]
+    assert len(train) >= 2
+
+    # poison one ticker's features in the FIRST training cross-section
+    # and another ticker's features in the eval cross-section
+    drop_train = train[0].X.index[0]
+    drop_eval = eval_cs.X.index[1]
+    train0 = train[0]._replace(X=train[0].X.copy())
+    train0.X.loc[drop_train] = np.nan
+    eval_mod = eval_cs._replace(X=eval_cs.X.copy())
+    eval_mod.X.loc[drop_eval] = np.nan
+    dataset = [eval_mod if c is eval_cs else (train0 if c is train[0] else c)
+               for c in dataset]
+    # train blocks as run_walk_forward sees them (i.e. with the poisoned X)
+    train = [
+        c for c in dataset
+        if c.label_end is not None and c.label_end <= eval_mod.date and c.date < eval_mod.date
+    ]
+
+    out = run_walk_forward("spy", dataset, graph_arm="dynamic")
+
+    # --- fit edge_index matches the expected re-mapped block diagonal ---
+    fit = spy_env[-1]
+
+    def remap(edge, keep):
+        """Independent re-implementation: old node id -> new row position."""
+        new_id = np.full(len(keep), -1, dtype=np.int64)
+        new_id[np.asarray(keep, dtype=bool)] = np.arange(int(np.sum(keep)))
+        e = np.asarray(edge)
+        s, d = new_id[e[0]], new_id[e[1]]
+        m = (s >= 0) & (d >= 0)
+        return np.stack([s[m], d[m]])
+
+    expected_parts = []
+    offset = 0
+    for c in train:
+        Xb = backtest.standardize(pd.concat([d.X for d in train]), c.X)
+        ok = Xb.notna().all(axis=1) & c.y.notna()
+        n_keep = int(ok.sum())
+        e = remap(c.edge_index, ok.to_numpy())
+        if e.size > 0:
+            expected_parts.append(torch.as_tensor(e) + offset)
+        offset += n_keep
+    expected = (
+        torch.cat(expected_parts, dim=1).contiguous() if expected_parts
+        else torch.empty((2, 0), dtype=torch.long)
+    )
+    got = fit["edge"]
+    assert got is not None
+    assert got.shape == expected.shape
+    assert torch.equal(got.cpu(), expected)
+    # the poisoned training ticker was actually dropped (test is meaningful)
+    assert offset == len(train) * len(train[0].X) - 1
+
+    # every node id points at a surviving row, and offsets use actual
+    # surviving row counts (not edge maxima)
+    n_fit = fit["X"].shape[0]
+    assert got.numel() == 0 or int(got.max()) < n_fit
+
+    # --- predictions align with surviving eval rows ---
+    rows = out[out["date"] == eval_mod.date]
+    assert drop_eval not in set(rows["ticker"])
+    assert len(rows) == len(eval_mod.X) - 1
+    # spy predict returns arange -> scores recover row positions
+    assert list(rows["score"]) == list(range(len(rows)))

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 
+import numpy as np
 import pandas as pd
 import torch
 
@@ -85,23 +86,44 @@ def training_cross_sections(dataset: list[CrossSection], date) -> list[CrossSect
     return [c for c in dataset if c.label_end is not None and c.label_end <= t]
 
 
-def _block_diagonal(blocks: list[torch.Tensor]) -> torch.Tensor:
-    """Concatenate per-block (2,E) edge tensors with row offsets applied."""
+def _block_diagonal(blocks: list[tuple[torch.Tensor | None, int]]) -> torch.Tensor:
+    """Concatenate per-block (2,E) edge tensors with row offsets applied.
+
+    Each block is an `(edge, n_rows)` pair; the offset advances by the
+    block's actual surviving row count so rows of different dates stay
+    correctly aligned even when some rows were dropped.
+    """
     parts: list[torch.Tensor] = []
     offset = 0
-    for e in blocks:
+    for e, n_rows in blocks:
         if e is None or e.numel() == 0:
+            offset += n_rows
             continue
         parts.append(e + offset)
-        offset += e.max().item() + 1
+        offset += n_rows
     if not parts:
         return torch.empty((2, 0), dtype=torch.long)
     return torch.cat(parts, dim=1).contiguous()
 
 
-def _clip_edges(edge: torch.Tensor, n_rows: int) -> torch.Tensor:
-    mask = (edge[0] < n_rows) & (edge[1] < n_rows)
-    return edge[:, mask].contiguous()
+def _reindex_edges(edge: torch.Tensor | None, keep) -> torch.Tensor:
+    """Re-map node ids through the surviving-ticker mask.
+
+    `edge` was built for the full ticker list of a cross-section; rows whose
+    ticker was dropped (NaN features / NaN target) disappear, so surviving
+    tickers' node ids must shift to their new row positions and any edge
+    touching a dropped ticker must be removed.
+    """
+    keep = np.asarray(keep, dtype=bool)
+    if edge is None or edge.numel() == 0:
+        return torch.empty((2, 0), dtype=torch.long)
+    new_id = np.full(keep.shape[0], -1, dtype=np.int64)
+    new_id[keep] = np.arange(int(keep.sum()))
+    e = edge.numpy()
+    src, dst = new_id[e[0]], new_id[e[1]]
+    mask = (src >= 0) & (dst >= 0)
+    out = np.stack([src[mask], dst[mask]])
+    return torch.as_tensor(out, dtype=torch.long).contiguous()
 
 
 def run_walk_forward(
@@ -138,22 +160,21 @@ def run_walk_forward(
         for c in train:
             Xb = standardize(stats_frame, c.X)
             ok = Xb.notna().all(axis=1) & c.y.notna()
-            blocks.append((Xb.loc[ok], c.y.loc[ok], c))
+            base_edge = c.edge_index if graph_arm == "dynamic" else static_edge
+            blocks.append(
+                (Xb.loc[ok], c.y.loc[ok], _reindex_edges(base_edge, ok.to_numpy()))
+            )
         X_fit = pd.concat([b[0] for b in blocks])
         y_fit = pd.concat([b[1] for b in blocks])
         if len(X_fit) == 0:
             continue  # no usable (fully non-NaN) training rows yet
 
         # GCN training graph: one block-diagonal edge_index; rows of
-        # different dates stay disconnected
-        if graph_arm == "dynamic":
-            block_edges = [b[2].edge_index for b in blocks]
-        elif graph_arm == "static":
-            block_edges = [static_edge for _ in blocks]
-        else:
+        # different dates stay disconnected. Block edges were re-mapped to
+        # each block's surviving rows above, so offsets align with X_fit.
+        if graph_arm not in ("dynamic", "static"):
             raise ValueError(f"unknown graph_arm={graph_arm!r}")
-        edge_fit = _block_diagonal(block_edges)
-        edge_fit = _clip_edges(edge_fit, len(X_fit))
+        edge_fit = _block_diagonal([(b[2], len(b[0])) for b in blocks])
 
         model = make_models(seed=SEED)[model_name]  # fresh per date
         model.fit(X_fit.to_numpy(), y_fit.to_numpy(), edge_index=edge_fit)
@@ -161,10 +182,10 @@ def run_walk_forward(
         X_ev = standardize(stats_frame, cs.X)
         ok_ev = X_ev.notna().all(axis=1) & cs.y.notna()
         X_ev = X_ev.loc[ok_ev]
-        edge_ev = (
-            cs.edge_index if graph_arm == "dynamic" else static_edge
+        edge_ev = _reindex_edges(
+            cs.edge_index if graph_arm == "dynamic" else static_edge,
+            ok_ev.to_numpy(),
         )
-        edge_ev = _clip_edges(edge_ev, len(X_ev))
         scores = model.predict(X_ev.to_numpy(), edge_index=edge_ev)
 
         for ticker, s in zip(X_ev.index, scores):
