@@ -15,7 +15,12 @@ import pytest
 import torch
 
 from gnn_equity import backtest
-from gnn_equity.backtest import build_dataset, decision_dates, run_walk_forward
+from gnn_equity.backtest import (
+    ICDriftDetector,
+    build_dataset,
+    decision_dates,
+    run_walk_forward,
+)
 
 HORIZON = 21
 
@@ -183,7 +188,7 @@ def test_output_schema_and_gcn_smoke(frames):
         out = run_walk_forward("gcn", dataset, graph_arm=graph_arm)
         assert list(out.columns) == [
             "date", "ticker", "model", "arm", "graph_arm",
-            "score", "rank_target", "ret",
+            "score", "rank_target", "ret", "retrained",
         ]
         assert (out["model"] == "gcn").all()
         assert (out["arm"] == "scheduled").all()
@@ -284,3 +289,93 @@ def test_nan_rows_reindex_edges_to_surviving_tickers(frames, spy_env):
     assert len(rows) == len(eval_mod.X) - 1
     # spy predict returns arange -> scores recover row positions
     assert list(rows["score"]) == list(range(len(rows)))
+
+
+# --------------------------------------------------- drift arms (Task 7)
+
+def test_detector_logic():
+    """Pinned firing rule: mean(trailing[-warmup:]) <= threshold*baseline."""
+    d = ICDriftDetector()
+    assert d.should_retrain([0.1] * 6, baseline_ic=0.4) is True
+    assert d.should_retrain([0.5] * 6, baseline_ic=0.4) is False
+    # warmup: shorter histories never fire
+    for hist in ([0.1] * 5, [], [-1.0] * 3):
+        assert d.should_retrain(hist, baseline_ic=0.4) is False
+    # custom params honored
+    d2 = ICDriftDetector(warmup=3, threshold_frac=0.25)
+    assert d2.should_retrain([0.05] * 3, baseline_ic=0.4) is True  # 0.05 <= 0.1
+    assert d2.should_retrain([0.15] * 3, baseline_ic=0.4) is False  # 0.15 > 0.1
+    # only the last `warmup` entries matter
+    assert d.should_retrain([0.9] * 4 + [0.0] * 6, baseline_ic=0.4) is True
+
+
+def test_frozen_fits_once(frames, spy_env):
+    close, volume = frames
+    grid = decision_dates(close, start="2024-01-01")
+    dataset = build_dataset(close, volume, grid)
+    out = run_walk_forward("spy", dataset, arm="frozen")
+    n_dates = out["date"].nunique()
+    assert n_dates >= 6
+    assert len(spy_env) == 1  # exactly one fit, at the first decision date
+    assert (out["arm"] == "frozen").all()
+    assert not out["retrained"].any()
+
+
+def _flip_dataset(n_months: int = 30, n: int = 10, seed: int = 3, flip_after: int = 12):
+    """Synthetic cross-sections: y = +X[:,0] for the first `flip_after`
+    months, y = -X[:,0] afterwards (ranks preserved under the sign flip)."""
+    from gnn_equity.backtest import CrossSection
+
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2023-01-02", periods=n_months, freq="MS")
+    out = []
+    for i, t in enumerate(dates):
+        X = pd.DataFrame(
+            rng.normal(size=(n, 3)),
+            columns=["a", "b", "c"],
+            index=[f"T{j:02d}" for j in range(n)],
+        )
+        sign = 1.0 if i < flip_after else -1.0
+        y = sign * X["a"]
+        label_end = t + pd.Timedelta(days=25)  # matures before next month's date
+        out.append(
+            CrossSection(
+                date=t, X=X, y=y, tickers=list(X.index),
+                edge_index=None, ret=y, label_end=label_end,
+            )
+        )
+    return out, dates[flip_after]
+
+
+def test_detector_end_to_end(monkeypatch):
+    """After the y ~ X[:,0] relation flips, the detector arm refits (at least
+    once, after the flip) while the frozen arm never refits."""
+    ds, flip_date = _flip_dataset()
+
+    # frozen with a counting spy: exactly one fit forever
+    fits: list = []
+
+    class CountingRidge:
+        def __init__(self) -> None:
+            self.n_fit = 0
+
+        def fit(self, X, y, edge_index=None):
+            self.n_fit += 1
+            fits.append(self.n_fit)
+            return self
+
+        def predict(self, X, edge_index=None):
+            return np.asarray(X)[:, 0]
+
+    monkeypatch.setattr(backtest, "make_models", lambda seed=0: {"ridge": CountingRidge()})
+    out_frozen = run_walk_forward("ridge", ds, arm="frozen")
+    assert out_frozen["date"].nunique() >= 20
+    assert len(fits) == 1
+
+    # detector with the REAL ridge: retrained column must flag >= 1 post-flip
+    out_det = run_walk_forward("ridge", ds, arm="detector")
+    retrain_dates = sorted(out_det.loc[out_det["retrained"], "date"].unique())
+    assert len(retrain_dates) >= 1
+    assert all(pd.Timestamp(d) > flip_date for d in retrain_dates)
+    assert (out_det["arm"] == "detector").all()
+    assert not out_frozen["retrained"].any()

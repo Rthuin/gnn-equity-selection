@@ -6,7 +6,8 @@ Leakage rules enforced here:
   end (date position + 21) is <= t's position — labels never straddle t.
 - Standardization stats are recomputed per decision date from the training
   rows only, so appending future data cannot move scores at past dates.
-- The scheduled arm instantiates a FRESH model per decision date.
+- The scheduled arm instantiates a FRESH model per decision date; the
+  frozen arm fits once; the detector arm refits only on IC-drift alarm.
 - GCN: one block-diagonal training graph (per-cross-section graphs, row
   offsets), and always the current cross-section's own graph at predict.
 """
@@ -126,25 +127,74 @@ def _reindex_edges(edge: torch.Tensor | None, keep) -> torch.Tensor:
     return torch.as_tensor(out, dtype=torch.long).contiguous()
 
 
+class ICDriftDetector:
+    """Retrain trigger on realized information-coefficient decay.
+
+    Fires iff the mean of the last ``warmup`` realized monthly Spearman ICs
+    has fallen to ``threshold_frac`` of the IC the model achieved at fit
+    time on (the tail of) its training data. Never fires before ``warmup``
+    months of realized IC have accumulated.
+    """
+
+    def __init__(self, warmup: int = 6, threshold_frac: float = 0.5) -> None:
+        self.warmup = warmup
+        self.threshold_frac = threshold_frac
+
+    def should_retrain(self, trailing_ic: list[float], baseline_ic: float) -> bool:
+        if len(trailing_ic) < self.warmup:
+            return False
+        recent = float(np.mean(trailing_ic[-self.warmup :]))
+        return bool(recent <= self.threshold_frac * baseline_ic)
+
+
+def _spearman(a, b) -> float:
+    """Spearman correlation of two equal-length sequences (NaN-safe)."""
+    s1, s2 = pd.Series(np.asarray(a, dtype=float)), pd.Series(np.asarray(b, dtype=float))
+    return float(s1.corr(s2, method="spearman"))
+
+
 def run_walk_forward(
     model_name: str,
     dataset: list[CrossSection],
     arm: str = "scheduled",
     graph_arm: str = "dynamic",
-    detector=None,  # reserved: wired in a later task
+    detector=None,
 ) -> pd.DataFrame:
     """Long predictions frame: date, ticker, model, arm, graph_arm, score,
-    rank_target, ret. Expanding window, purged, fresh model per date
-    (scheduled arm)."""
-    if arm != "scheduled":
-        raise NotImplementedError(f"arm={arm!r} arrives in a later task")
+    rank_target, ret, retrained. Expanding purged window.
+
+    Arms:
+    - ``scheduled``: fresh model fit at every decision date.
+    - ``frozen``: one fit at the first usable decision date, reused after.
+    - ``detector``: refit only when ``detector`` (default
+      :class:`ICDriftDetector`) fires. ``baseline_ic`` is the Spearman IC
+      of the freshly fitted model's predictions on the last 20% of training
+      cross-sections (by time); ``trailing_ic`` is the realized per-month
+      Spearman IC of the deployed model (scores vs realized rank_target),
+      accumulated month by month during the walk.
+
+    Retrain events are exposed via the boolean ``retrained`` column: True on
+    the rows of a decision date where a refit (beyond the initial fit)
+    happened, so figures can mark those dates later. The initial fit is
+    never flagged.
+    """
+    if arm not in ("scheduled", "frozen", "detector"):
+        raise ValueError(f"unknown arm={arm!r}")
+    if graph_arm not in ("dynamic", "static"):
+        raise ValueError(f"unknown graph_arm={graph_arm!r}")
+    if arm == "detector" and detector is None:
+        detector = ICDriftDetector()
+
     if not dataset:
         return pd.DataFrame(
             columns=["date", "ticker", "model", "arm", "graph_arm",
-                     "score", "rank_target", "ret"]
+                     "score", "rank_target", "ret", "retrained"]
         )
 
     static_edge = dataset[0].edge_index
+    model = None
+    trailing_ic: list[float] = []
+    baseline_ic = float("nan")
 
     records: list[dict] = []
     for cs in dataset:
@@ -172,12 +222,33 @@ def run_walk_forward(
         # GCN training graph: one block-diagonal edge_index; rows of
         # different dates stay disconnected. Block edges were re-mapped to
         # each block's surviving rows above, so offsets align with X_fit.
-        if graph_arm not in ("dynamic", "static"):
-            raise ValueError(f"unknown graph_arm={graph_arm!r}")
         edge_fit = _block_diagonal([(b[2], len(b[0])) for b in blocks])
 
-        model = make_models(seed=SEED)[model_name]  # fresh per date
-        model.fit(X_fit.to_numpy(), y_fit.to_numpy(), edge_index=edge_fit)
+        # ---- arm-specific fit policy --------------------------------
+        need_fit = False
+        if arm == "scheduled" or model is None:
+            need_fit = True
+        elif arm == "detector" and detector.should_retrain(trailing_ic, baseline_ic):
+            need_fit = True
+
+        retrained = False
+        if need_fit:
+            model = make_models(seed=SEED)[model_name]
+            model.fit(X_fit.to_numpy(), y_fit.to_numpy(), edge_index=edge_fit)
+            if arm == "detector":
+                # a fit beyond the very first one (i.e. after some realized
+                # IC has accumulated) is a detector-triggered retrain event
+                retrained = bool(trailing_ic)
+                # baseline: IC of the fresh model on the last 20% of
+                # training cross-sections (by time), with their own
+                # block-diagonal subgraph.
+                n_tail = max(1, int(np.ceil(0.2 * len(blocks))))
+                tail = blocks[-n_tail:]
+                X_tail = pd.concat([b[0] for b in tail])
+                y_tail = pd.concat([b[1] for b in tail])
+                edge_tail = _block_diagonal([(b[2], len(b[0])) for b in tail])
+                pred = model.predict(X_tail.to_numpy(), edge_index=edge_tail)
+                baseline_ic = _spearman(pred, y_tail.to_numpy())
 
         X_ev = standardize(stats_frame, cs.X)
         ok_ev = X_ev.notna().all(axis=1) & cs.y.notna()
@@ -187,6 +258,13 @@ def run_walk_forward(
             ok_ev.to_numpy(),
         )
         scores = model.predict(X_ev.to_numpy(), edge_index=edge_ev)
+
+        # realized IC of the deployed model on this month (feeds the
+        # detector's trailing window for the next decision date)
+        if arm == "detector":
+            ic = _spearman(scores, cs.y.loc[ok_ev].to_numpy())
+            if np.isfinite(ic):
+                trailing_ic.append(ic)
 
         for ticker, s in zip(X_ev.index, scores):
             records.append(
@@ -199,11 +277,12 @@ def run_walk_forward(
                     "score": float(s),
                     "rank_target": float(cs.y.loc[ticker]),
                     "ret": float(cs.ret.loc[ticker]),
+                    "retrained": retrained,
                 }
             )
 
     return pd.DataFrame(
         records,
         columns=["date", "ticker", "model", "arm", "graph_arm",
-                 "score", "rank_target", "ret"],
+                 "score", "rank_target", "ret", "retrained"],
     )
